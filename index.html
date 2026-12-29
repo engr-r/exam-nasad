@@ -5498,6 +5498,77 @@ async function youtubeSource(subject, raw) {
     return sourceRecord(subject, { name: title, kind: 'youtube', url, size: 0 });
 }
 
+// ─── WORD AND POWERPOINT EQUATIONS ──────────────────────────────
+// Office stores an equation as a tree of parts. Reading only its letters turns V²/R into "V2R",
+// so the tree is rewritten as LaTeX, which keeps the layout.
+const MATH_SIGNS = { '∑': '\\sum', '∏': '\\prod', '∐': '\\coprod', '∫': '\\int', '∬': '\\iint', '∭': '\\iiint', '∮': '\\oint', '⋃': '\\bigcup', '⋂': '\\bigcap' };
+const MATH_FENCES = { '{': '\\{', '}': '\\}', '‖': '\\|', '⟨': '\\langle ', '⟩': '\\rangle ', '〈': '\\langle ', '〉': '\\rangle ', '⌊': '\\lfloor ', '⌋': '\\rfloor ', '⌈': '\\lceil ', '⌉': '\\rceil ' };
+const MATH_ACCENTS = { '‾': 'bar', '¯': 'bar', '→': 'vec', '^': 'hat', '˙': 'dot', '¨': 'ddot', '~': 'tilde', '\u0302': 'hat', '\u0304': 'bar', '\u0305': 'overline', '\u20d7': 'vec', '\u20d1': 'vec', '\u0307': 'dot', '\u0308': 'ddot', '\u0303': 'tilde' };
+const MATH_FUNCTIONS = /^(sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|coth|arcsin|arccos|arctan|log|ln|exp|lim|max|min|det)$/;
+
+const mathLetters = s => s.replace(/\\/g, '\\backslash ').replace(/[{}#%&_$]/g, '\\$&').replace(/\^/g, '\\hat{}').replace(/~/g, '\\sim ');
+const part = (node, name) => [...node.children].find(c => c.tagName === 'm:' + name);
+const setting = (node, props, name) => part(part(node, props) || node, name)?.getAttribute('m:val') ?? null;
+
+// "lim" or "log" under a subscript stays a function name, not three letters
+const mathBase = s => { const t = s.trim(); return /^\\[a-z]+$/.test(t) ? t : `{${t}}`; };
+
+function ommlToLatex(node) {
+    const all = n => n ? [...n.children].map(ommlToLatex).join('') : '';
+    const get = name => all(part(node, name));
+    const tag = node.tagName;
+    if (tag === 'm:t') {
+        const s = node.textContent;
+        return MATH_FUNCTIONS.test(s.trim()) ? `\\${s.trim()} ` : mathLetters(s);
+    }
+    if (/Pr$/.test(tag) || tag === 'w:del' || tag === 'mc:Fallback') return '';
+
+    switch (tag) {
+        case 'm:f': {
+            const kind = setting(node, 'fPr', 'type');
+            if (kind === 'lin') return `{${get('num')}}/{${get('den')}}`;
+            return `${kind === 'noBar' ? '\\genfrac{}{}{0pt}{}' : '\\frac'}{${get('num')}}{${get('den')}}`;
+        }
+        case 'm:sSup': return `{${get('e')}}^{${get('sup')}}`;
+        case 'm:sSub': return `${mathBase(get('e'))}_{${get('sub')}}`;
+        case 'm:sSubSup': return `{${get('e')}}_{${get('sub')}}^{${get('sup')}}`;
+        case 'm:sPre': return `{}_{${get('sub')}}^{${get('sup')}}{${get('e')}}`;
+        case 'm:rad': { const deg = get('deg'); return deg ? `\\sqrt[${deg}]{${get('e')}}` : `\\sqrt{${get('e')}}`; }
+        case 'm:nary': {
+            const chr = setting(node, 'naryPr', 'chr') || '∫', sub = get('sub'), sup = get('sup');
+            return `${MATH_SIGNS[chr] || chr}${sub ? `_{${sub}}` : ''}${sup ? `^{${sup}}` : ''}{${get('e')}}`;
+        }
+        case 'm:d': {
+            const fence = (name, usual) => { const c = setting(node, 'dPr', name) ?? usual; return c === '' ? '.' : MATH_FENCES[c] || c; };
+            const between = setting(node, 'dPr', 'sepChr') ?? '|';
+            const items = [...node.children].filter(c => c.tagName === 'm:e').map(all);
+            return `\\left${fence('begChr', '(')}${items.join(MATH_FENCES[between] || between)}\\right${fence('endChr', ')')}`;
+        }
+        case 'm:m': {
+            const rows = [...node.children].filter(c => c.tagName === 'm:mr').map(r => [...r.children].filter(c => c.tagName === 'm:e').map(all).join(' & '));
+            return `\\begin{matrix}${rows.join(' \\\\ ')}\\end{matrix}`;
+        }
+        case 'm:eqArr': {   // lines of working; "&" marks where they line up
+            const rows = [...node.children].filter(c => c.tagName === 'm:e').map(e => all(e).replace(/\\&/g, '&'));
+            return `\\begin{aligned}${rows.join(' \\\\ ')}\\end{aligned}`;
+        }
+        case 'm:func': return `${get('fName').trim()} {${get('e')}}`;
+        case 'm:limLow': return `${mathBase(get('e'))}_{${get('lim')}}`;
+        case 'm:limUpp': return `\\overset{${get('lim')}}{${get('e')}}`;
+        case 'm:acc': {
+            const chr = setting(node, 'accPr', 'chr') ?? '\u0302';
+            return MATH_ACCENTS[chr] ? `\\${MATH_ACCENTS[chr]}{${get('e')}}` : `\\overset{${chr}}{${get('e')}}`;
+        }
+        case 'm:bar': return `\\${setting(node, 'barPr', 'pos') === 'top' ? 'overline' : 'underline'}{${get('e')}}`;
+        case 'm:groupChr': return `\\${setting(node, 'groupChrPr', 'pos') === 'top' ? 'overbrace' : 'underbrace'}{${get('e')}}`;
+        case 'm:borderBox': return `\\boxed{${get('e')}}`;
+    }
+    return all(node);
+}
+
+// MathType and the old Equation Editor save a picture and private data, which can't be read
+const hasOldEquation = doc => [...doc.getElementsByTagName('*')].some(el => /Equation|MathType/i.test(el.getAttribute('ProgID') || el.getAttribute('progId') || ''));
+
 // ─── MAKING AN EXAM WITH THE AI ─────────────────────────────────
 // The code, not the AI, decides how many questions of each kind there are: it plans the slots,
 // accepts only clean and new answers, and asks again for whatever is still missing.
@@ -6166,6 +6237,7 @@ function quickSet(subject, size = 5) {
 
 // Start review takes what is due; Quick 5 is five of those, topped up with new ones
 function startQuick(review = false) {
+    if (resumePaused('quick')) return;
     const set = quickSet(activeExamSubject, review ? REVIEW_SIZE : 5);
     const questions = review ? set.questions.slice(0, set.due) : set.questions;
     if (!questions.length) return showToast('Nothing is due. Come back later, or start an exam.');
@@ -6559,11 +6631,14 @@ function updatePauseUI() {
 
 const examLive = () => !document.getElementById('examActiveView').classList.contains('hidden');
 
-async function exitExamSession() {
-    if (!await ask({ title: 'Exit this exam?', message: 'Your answers will be discarded.', ok: 'Exit', danger: true }) || !examLive()) return;
+// Leaving never loses work: the exam is kept under "Paused" on the home screen
+function exitExamSession() {
+    if (!examLive()) return;
     clearInterval(examTimerInterval);
+    const kept = keepForLater();
     clearActiveExamState();
     closeExamSummary();
+    if (kept) showToast('Paused. Tap Resume when you want to continue.');
 }
 
 async function submitExam(forceSubmit = false) {
@@ -7161,6 +7236,76 @@ document.addEventListener('keydown', (e) => {
 });
 
 
+
+// ─── LEAVE AN EXAM AND COME BACK TO IT ──────────────────────────
+// Exiting keeps the answers, time left and drawings on this device until the exam is resumed or removed.
+const PAUSED_KEY = 'enPausedExams';
+function readPaused() { try { return JSON.parse(userStore.getItem(PAUSED_KEY) || '{}') || {}; } catch { return {}; } }
+function writePaused(all) {
+    if (Object.keys(all).length) userStore.setItem(PAUSED_KEY, JSON.stringify(all));
+    else userStore.removeItem(PAUSED_KEY);
+}
+// a whole exam, its mistakes retake and a quick round are each kept separately
+const pauseKey = (examId, retake) => examId ? examId + (retake ? ':retake' : '') : 'quick';
+
+function keepForLater() {
+    const current = examQuestions[currentRapidIndex];
+    const ink = examQuestions.map(q => (q === current ? inkStrokes : inkPages.get(q)?.strokes) || []);
+    const started = currentRapidIndex > 0 || examUserAnswers.some(Boolean) || examConfidence.some(c => c !== '—') || ink.some(page => page.length);
+    if (!started) return false;   // opened and closed again: nothing to keep
+    isExamPaused = false;
+    saveActiveExamState();
+    const id = isQuickRound ? null : activeExamId, all = readPaused();
+    all[pauseKey(id, isRetakeMode)] = {
+        session: userStore.getItem('enActiveExamSession'), questions: userStore.getItem('enActiveExamQuestions'), ink,
+        examId: id, retake: isRetakeMode, name: id ? displayName(id, examFileName) : examFileName,
+        at: currentRapidIndex + 1, of: examQuestions.length, left: examRemainingSeconds, savedAt: Date.now()
+    };
+    writePaused(all);
+    return true;
+}
+
+function resumePaused(key) {
+    const all = readPaused(), saved = all[key];
+    if (!saved) return false;
+    closeExamSummary();
+    userStore.setItem('enActiveExamQuestions', saved.questions);
+    userStore.setItem('enActiveExamSession', saved.session);
+    if (!restoreActiveExamSession()) { clearActiveExamState(); showToast("That paused exam couldn't be opened."); return false; }
+    delete all[key];
+    writePaused(all);
+    examQuestions.forEach((q, i) => { if (saved.ink?.[i]?.length) inkPages.set(q, { strokes: saved.ink[i], undo: [], redo: [] }); });
+    showInkPage(examQuestions[currentRapidIndex]);
+    paintSubjects();
+    return true;
+}
+
+async function discardPaused(key) {
+    if (!await ask({ title: 'Remove this paused exam?', message: 'The answers you gave in it are removed. The exam itself stays.', ok: 'Remove', danger: true })) return;
+    const all = readPaused();
+    delete all[key];
+    writePaused(all);
+    renderAvailableExams();
+}
+
+function renderPaused() {
+    const section = document.getElementById('pausedSection');
+    if (!examsLoaded) return void (section.hidden = true);
+    const all = readPaused();
+    // a deleted exam takes its paused copy with it
+    const gone = Object.keys(all).filter(k => all[k].examId && !ownExams.some(e => e.id === all[k].examId));
+    if (gone.length) { gone.forEach(k => delete all[k]); writePaused(all); }
+    const list = Object.entries(all).sort(([, a], [, b]) => b.savedAt - a.savedAt);
+    section.hidden = !list.length;
+    document.getElementById('pausedList').innerHTML = list.map(([key, p]) => {
+        const k = escapeHtml(key), name = escapeHtml(p.examId ? displayName(p.examId, p.name) : p.name);
+        return `<div class="exam-row">
+            <button type="button" class="exam-open" onclick="resumePaused('${k}')"><span class="exam-title">${name}${p.retake ? ' · Retake' : ''}</span><span class="exam-meta">Question ${Number(p.at)} of ${Number(p.of)} · ${formatExamCountdown(p.left)} left</span></button>
+            <button type="button" class="retake-btn" onclick="resumePaused('${k}')" aria-label="Resume ${name}">Resume</button>
+            <button type="button" class="more-btn" onclick="discardPaused('${k}')" aria-label="Remove paused ${name}"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+        </div>`;
+    }).join('');
+}
 
 // ─── REPORT A PROBLEM ───────────────────────────────────────────
 // No server: the report is an email the person sends. It is also copied, in case no email app opens.
